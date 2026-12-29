@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Two of Us: listen together</title>
+<style>
+:root{color-scheme:light;--bg:#e9ecfb;--panel:#fff;--ink:#1d1a45;--soft:#5b5887;--line:#c9cdf0;--a:#c92f5e;--b:#08766b}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#17142f;--panel:#221e45;--ink:#f1efff;--soft:#aba7d6;--line:#3b3670;--a:#ff7d9f;--b:#55dcc8}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Trebuchet MS",system-ui,sans-serif}
+main{max-width:640px;margin:auto;padding:20px 16px 48px}
+h1{font:italic 700 2rem/1.1 Georgia,serif;margin:0 0 8px}
+h2{font:italic 700 1.25rem Georgia,serif;margin:28px 0 8px}
+input,button{font:inherit;color:var(--ink);background:var(--panel);border:2px solid var(--line);border-radius:8px;padding:10px 14px}
+button{cursor:pointer}button.main{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+:focus-visible{outline:3px solid var(--a);outline-offset:2px}
+input[type=range]{padding:0;border:0;width:100%;accent-color:var(--a)}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.row>input{flex:1;min-width:0}
+#join input{display:block;width:100%;margin:10px 0}#pick{max-width:100%}
+[hidden]{display:none!important}
+/* the splitter cable: one song, two listeners */
+#cable{display:flex;align-items:center;margin:8px 0 16px;font-weight:700}
+#cable i{flex:1;height:4px;background:linear-gradient(90deg,var(--a),var(--b));margin:0 10px;border-radius:4px}
+#me{color:var(--a)}#them{color:var(--b)}
+#stage{position:relative;background:var(--panel);border-radius:18px;overflow:hidden;min-height:80px}
+#stage iframe,#stage video{display:block;width:100%;border:0}
+#ytwrap{position:relative;aspect-ratio:16/9}#ytwrap iframe{height:100%;pointer-events:none}
+video{max-height:360px}
+#title{font-weight:700;margin:12px 0 4px;overflow-wrap:anywhere}
+ol{list-style:none;padding:0;margin:0}
+li{display:flex;gap:8px;align-items:center;border-bottom:1px solid var(--line);padding:6px 0}
+li button{background:none;border:0;text-align:left;padding:8px 4px}li button:first-child{flex:1;overflow-wrap:anywhere}
+li.on{font-weight:700;color:var(--a)}li.on button{color:inherit}li small{color:var(--soft)}
+#msg{color:var(--a);min-height:1.5em;margin:6px 0}
+</style>
+</head>
+<body>
+<main>
+<h1>Two of Us</h1>
+
+<section id="join">
+<p>Enter your name and share the room link with your friend.</p>
+<input id="name" placeholder="Your name" maxlength="20" aria-label="Your name">
+<input id="code" placeholder="Room code" maxlength="30" aria-label="Room code">
+<button class="main" id="enter">Join room</button>
+</section>
+
+<section id="app" hidden>
+<div id="cable"><span id="me"></span><i></i><span id="them"></span></div>
+<div id="stage">
+  <div id="ytwrap" hidden><div id="yt"></div></div>
+  <div id="spwrap" hidden><div id="sp"></div></div>
+  <video id="file" playsinline hidden></video>
+</div>
+<div id="title">Add a song to begin</div>
+<input type="range" id="seek" min="0" max="100" value="0" aria-label="Song position">
+<div class="row"><span id="time">0:00</span></div>
+<div class="row">
+  <button id="prev">Previous</button>
+  <button id="toggle" class="main">Play</button>
+  <button id="next">Next</button>
+  <button id="share">Copy invite link</button>
+</div>
+<div class="row"><label for="vol">My volume</label><input type="range" id="vol" min="0" max="100" value="80"></div>
+<p id="msg" role="status"></p>
+<form class="row" id="add"><input id="link" placeholder="YouTube or Spotify link" aria-label="YouTube or Spotify link"><button>Add link</button></form>
+<p><label>Or upload from this device<br><input type="file" id="pick" accept="audio/*,video/mp4,video/webm,.flac"></label></p>
+<h2>Queue</h2>
+<ol id="queue"></ol>
+</section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const file = $('file');
+let ws, me, room, state, got = 0, loaded = null, yt, ytReady, spApi, sp, spInfo = { pos: 0, dur: 0, paused: true }, endedSent = null, lastFix = 0, dragging = false;
+
+$('code').value = location.hash.slice(1) || Math.random().toString(36).slice(2, 10);
+
+window.onYouTubeIframeAPIReady = () => {
+  yt = new YT.Player('yt', { playerVars: { controls: 0, playsinline: 1, rel: 0 }, events: {
+    onReady: () => { ytReady = true; yt.setVolume($('vol').value); loaded = null; apply(); },
+    onStateChange: e => { if (e.data === 0) ended(); else if (e.data === 1) apply(); },
+    onError: () => say('YouTube will not let this video play here. Try another upload of the song.')
+  }});
+};
+window.onSpotifyIframeApiReady = api => { spApi = api; loaded = null; apply(); };
+function loadScript(src) { const s = document.createElement('script'); s.src = src; document.body.append(s); }
+
+$('enter').onclick = () => {
+  me = $('name').value.trim() || 'Friend';
+  room = $('code').value.trim().toLowerCase() || 'ourroom';
+  location.hash = room;
+  $('join').hidden = true; $('app').hidden = false; $('me').textContent = me;
+  file.play().catch(() => {}); // the tap lets the browser play sound later
+  loadScript('https://www.youtube.com/iframe_api');
+  loadScript('https://open.spotify.com/embed/iframe-api/v1');
+  connect();
+};
+
+function connect() {
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
+  ws.onopen = () => { say(''); send({ type: 'join', room, name: me }); };
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.type === 'error') return say(m.text);
+    state = m; got = performance.now();
+    render(); apply(true);
+  };
+  ws.onclose = () => { say('Connection lost. Reconnecting...'); setTimeout(connect, 2000); };
+}
+const send = m => ws.readyState === 1 && ws.send(JSON.stringify(m));
+const say = t => $('msg').textContent = t;
+const track = () => state && state.queue.find(t => t.id === state.current);
+const target = () => state.position + (state.playing ? (performance.now() - got) / 1000 : 0);
+
+// Make this device match the room. "force" means someone just pressed something.
+function apply(force) {
+  const t = track(); if (!t) return;
+  if (loaded !== t.id) load(t);
+  const want = target(), drifted = limit => Math.abs(now() - want) > limit;
+  if (t.kind === 'file') {
+    if (file.readyState && drifted(force ? 0.4 : 1)) file.currentTime = want;
+    if (state.playing && file.paused && !file.ended) file.play().catch(() => say('Tap Pause, then Play, to allow sound.'));
+    if (!state.playing && !file.paused) file.pause();
+  } else if (t.kind === 'youtube' && ytReady) {
+    const s = yt.getPlayerState();
+    if (state.playing) { if (s !== 1 && s !== 3 && s !== 0) yt.playVideo(); if (drifted(1.5)) yt.seekTo(want, true); }
+    else { if (s === 1 || s === 3) yt.pauseVideo(); if (force && drifted(0.5) && s !== 5) { yt.seekTo(want, true); yt.pauseVideo(); } }
+  } else if (t.kind === 'spotify' && sp) {
+    const cool = performance.now() - lastFix > 4000; // Spotify reacts slowly, so don't nag it
+    if (state.playing && spInfo.paused && (force || cool)) { sp.resume(); lastFix = performance.now(); }
+    if (!state.playing && !spInfo.paused) sp.pause();
+    if (spInfo.dur && want < spInfo.dur - 2 && drifted(2.5) && (force || cool)) { sp.seek(Math.floor(want)); lastFix = performance.now(); }
+  }
+}
+
+function load(t) {
+  if (t.kind === 'youtube' && !ytReady) return;
+  if (t.kind === 'spotify' && !spApi) return;
+  loaded = t.id; endedSent = null; say(''); $('stage').hidden = false;
+  file.pause(); if (ytReady) yt.stopVideo(); if (sp) sp.pause();
+  $('ytwrap').hidden = t.kind !== 'youtube';
+  $('spwrap').hidden = t.kind !== 'spotify';
+  file.hidden = t.kind !== 'file';
+  if (t.kind === 'file') { file.src = t.src; file.volume = $('vol').value / 100; }
+  if (t.kind === 'youtube') yt.cueVideoById(t.src, target());
+  if (t.kind === 'spotify') {
+    spInfo = { pos: 0, dur: 0, paused: true, at: 0 };
+    say('If Spotify stays silent, tap play inside the Spotify box once.');
+    if (sp) return sp.loadUri(t.src);
+    spApi.createController($('sp'), { uri: t.src, height: 152 }, c => {
+      sp = c;
+      c.addListener('playback_update', e => {
+        const d = e.data;
+        spInfo = { pos: d.position / 1000, dur: d.duration / 1000, paused: d.isPaused, at: performance.now() };
+        if (spInfo.dur && spInfo.pos >= spInfo.dur - 0.5) ended();
+      });
+      const cur = track(); if (cur && cur.kind === 'spotify') c.loadUri(cur.src);
+    });
+  }
+}
+
+function now() {
+  const t = track(); if (!t) return 0;
+  if (t.kind === 'file') return file.currentTime;
+  if (t.kind === 'youtube') return ytReady ? yt.getCurrentTime() || 0 : 0;
+  return spInfo.pos + (spInfo.paused ? 0 : (performance.now() - spInfo.at) / 1000);
+}
+function length() {
+  const t = track(); if (!t) return 0;
+  return (t.kind === 'file' ? file.duration : t.kind === 'youtube' ? ytReady && yt.getDuration() : spInfo.dur) || 0;
+}
+function ended() { if (state && state.playing && endedSent !== loaded) { endedSent = loaded; send({ type: 'ended', id: loaded }); } }
+file.onended = ended;
+file.onloadedmetadata = () => { $('stage').hidden = !file.videoWidth; apply(true); };
+file.onerror = () => say('This device cannot play that file format. Try an mp3.');
+
+function render() {
+  const t = track();
+  $('them').textContent = state.people.length > 1 ? (state.people.filter(n => n !== me).join(', ') || me) : 'waiting for friend';
+  $('title').textContent = t ? t.title : 'Add a song to begin';
+  $('toggle').textContent = state.playing ? 'Pause' : 'Play';
+  $('queue').replaceChildren(...state.queue.map(q => {
+    const li = document.createElement('li'); li.className = q.id === state.current ? 'on' : '';
+    const play = document.createElement('button'); play.textContent = q.title; play.onclick = () => send({ type: 'select', id: q.id });
+    const by = document.createElement('small'); by.textContent = q.by;
+    li.append(play, by);
+    if (q.id !== state.current) { const x = document.createElement('button'); x.textContent = 'Remove'; x.onclick = () => send({ type: 'remove', id: q.id }); li.append(x); }
+    return li;
+  }));
+}
+
+$('toggle').onclick = () => {
+  if (!state || !track()) return;
+  // if sound was blocked on this device, this tap unlocks it
+  if (!state.playing && track().kind === 'file') file.play().catch(() => {});
+  send({ type: state.playing ? 'pause' : 'play' });
+};
+$('next').onclick = () => send({ type: 'next' });
+$('prev').onclick = () => send({ type: 'prev' });
+$('share').onclick = () => navigator.clipboard.writeText(location.href).then(() => say('Invite link copied.'), () => say(location.href));
+$('seek').oninput = () => dragging = true;
+$('seek').onchange = e => { dragging = false; send({ type: 'seek', position: e.target.value / 100 * length() }); };
+$('vol').oninput = e => { file.volume = e.target.value / 100; if (ytReady) yt.setVolume(e.target.value); };
+$('add').onsubmit = e => { e.preventDefault(); if ($('link').value.trim()) { send({ type: 'add', url: $('link').value }); $('link').value = ''; say(''); } };
+$('pick').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  if (f.size > 100 * 1024 * 1024) return say('File is over 100 MB.');
+  say('Uploading...');
+  try {
+    const r = await fetch('/upload?' + new URLSearchParams({ room, name: f.name, by: me }), { method: 'POST', body: f });
+    say(r.ok ? '' : await r.text());
+  } catch { say('Upload failed. Check your connection and try again.'); }
+  e.target.value = '';
+};
+
+const fmt = s => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
+setInterval(() => {
+  if (!state || !track()) return;
+  apply();
+  if (!dragging && length()) $('seek').value = now() / length() * 100;
+  $('time').textContent = fmt(now()) + ' / ' + fmt(length());
+}, 1000);
+</script>
+</body>
+</html>
